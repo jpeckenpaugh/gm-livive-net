@@ -1,0 +1,12 @@
+[project]
+name = "Gem Miner"
+version = "0.1.0"
+main_scene = "res://volumetric_minesweeper.tscn"
+
+[board]
+grid_size = 10
+shell_cells = 488
+gem_count = 60
+
+[server]
+web_port = 8000
