@@ -64,6 +64,12 @@ jobs:
           mkdir -p build/web
           godot --headless --path . --export-release "Web" build/web/index.html
 
+      - name: Add INDEX game companion
+        run: |
+          set -euo pipefail
+          sed -i 's#</body>#<script src="https://idx.getops.net/idx.js?v=51" defer></script></body>#' build/web/index.html
+          grep -q 'idx.js' build/web/index.html
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
