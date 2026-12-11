@@ -67,7 +67,7 @@ jobs:
       - name: Add INDEX game companion
         run: |
           set -euo pipefail
-          sed -i 's#</body>#<script src="https://idx.getops.net/idx.js?v=51" defer></script></body>#' build/web/index.html
+          sed -i 's#</body>#<script src="https://idx.getops.net/idx.js?v=53" defer></script></body>#' build/web/index.html
           grep -q 'idx.js' build/web/index.html
 
       - name: Upload build artifact
