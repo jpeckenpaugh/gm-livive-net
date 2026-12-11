@@ -61,6 +61,7 @@ func _ready() -> void:
 	difficulty_option.item_selected.connect(_on_difficulty_selected)
 	restart_button.pressed.connect(reset_game)
 	reset_game()
+	_setup_web_bridge()
 
 func _on_difficulty_selected(index: int) -> void:
 	current_difficulty = index
@@ -512,3 +513,201 @@ func _integrity_text() -> String:
 		return "fragile (one crack ends the run)"
 	var remaining: int = max(max_strikes - strikes, 0)
 	return "%d/%d" % [remaining, max_strikes]
+
+# ---------------------------------------------------------------------------
+# INDEX control bridge (web builds only)
+#
+# Godot's web export has no DOM bridge of its own, but JavaScriptBridge is
+# enough to publish a small control surface and receive callbacks. Everything
+# here is inert on desktop/headless builds, so the game and the test suites
+# never depend on it.
+# ---------------------------------------------------------------------------
+
+var _web_window: JavaScriptObject = null
+var _web_cb_start: JavaScriptObject = null
+var _web_cb_stop: JavaScriptObject = null
+var _web_cb_restart: JavaScriptObject = null
+var _web_bridge_ready: bool = false
+var _web_demo_active: bool = false
+var _web_action_cooldown: float = 0.0
+var _web_state_accum: float = 0.0
+var _web_step_count: int = 0
+var _web_last_state: Dictionary = {}
+var _web_rng := RandomNumberGenerator.new()
+
+func _setup_web_bridge() -> void:
+	if not OS.has_feature("web"):
+		return
+	var js_window: JavaScriptObject = JavaScriptBridge.get_interface("window")
+	if js_window == null:
+		return
+	_web_window = js_window
+	_web_rng.randomize()
+	_web_cb_start = JavaScriptBridge.create_callback(_web_start_demo)
+	_web_cb_stop = JavaScriptBridge.create_callback(_web_stop_demo)
+	_web_cb_restart = JavaScriptBridge.create_callback(_web_restart)
+	_web_window.__gmStart = _web_cb_start
+	_web_window.__gmStop = _web_cb_stop
+	_web_window.__gmRestart = _web_cb_restart
+	JavaScriptBridge.eval("""
+		(function () {
+			if (!window.gemminer) {
+				window.gemminer = { version: 1, control: {} };
+			}
+			window.gemminer.version = 1;
+			window.gemminer.control.startDemo = function () { return window.__gmStart(); };
+			window.gemminer.control.stopDemo = function () { return window.__gmStop(); };
+			window.gemminer.control.restart = function () { return window.__gmRestart(); };
+			window.gemminer.control.getState = function () {
+				return window.__gmState ? JSON.parse(JSON.stringify(window.__gmState)) : { v: 1, ready: false };
+			};
+		})();
+	""", true)
+	_web_bridge_ready = true
+	_push_web_state(true)
+
+func _process(delta: float) -> void:
+	if not _web_bridge_ready:
+		return
+	_web_state_accum += delta
+	if _web_state_accum >= 0.25:
+		_web_state_accum = 0.0
+		_push_web_state()
+	if not _web_demo_active:
+		return
+	if game_over or game_won:
+		_push_web_state(true)
+		_web_stop_demo([])
+		return
+	_web_demo_tick(delta)
+
+# Any real key/pointer/touch event hands control back to the player. The demo
+# itself calls game functions directly, so it never trips this path.
+func _input(event: InputEvent) -> void:
+	if not _web_demo_active:
+		return
+	if event is InputEventKey and event.pressed:
+		_web_stop_demo([])
+	elif event is InputEventMouseButton and event.pressed:
+		_web_stop_demo([])
+	elif event is InputEventScreenTouch and event.pressed:
+		_web_stop_demo([])
+
+func _web_demo_tick(delta: float) -> void:
+	_web_action_cooldown -= delta
+	if is_navigating or _web_action_cooldown > 0.0:
+		return
+	_web_action_cooldown = 0.55
+	_web_step_count += 1
+	# Rotate every so often to show the whole geode, otherwise probe a cell on
+	# the visible face. Zero-number cells are always safe, so preferring them is
+	# a simple scripted strategy rather than a new solver.
+	if _web_step_count % 8 == 0:
+		rotate_cube_view(Vector3.UP, -PI * 0.5)
+		return
+	var coord: Variant = _web_pick_cell()
+	if coord == null:
+		rotate_cube_view(Vector3.UP, -PI * 0.5)
+		return
+	_on_tile_clicked(coord, MOUSE_BUTTON_LEFT)
+
+func _web_pick_cell() -> Variant:
+	var cells: Array = grid.face_cells.get(current_viewed_face, [])
+	var candidates: Array[Vector3i] = []
+	var safe: Array[Vector3i] = []
+	for cell in cells:
+		if cell.is_revealed or cell.is_marked or cell.is_detonated:
+			continue
+		candidates.append(cell.coord)
+		if grid.gems_populated and int(cell.face_neighbor_gems.get(current_viewed_face, 0)) == 0:
+			safe.append(cell.coord)
+	var pool: Array = safe if safe.size() > 0 else candidates
+	if pool.is_empty():
+		return null
+	return pool[_web_rng.randi_range(0, pool.size() - 1)]
+
+func _web_start_demo(_args: Array) -> bool:
+	if not _web_bridge_ready:
+		return false
+	if game_over or game_won:
+		reset_game()
+	_web_demo_active = true
+	_web_action_cooldown = 0.1
+	_web_step_count = 0
+	_push_web_state(true)
+	_emit_web_event("state", {"demo": true})
+	return true
+
+func _web_stop_demo(_args: Array) -> bool:
+	var was_active: bool = _web_demo_active
+	_web_demo_active = false
+	if was_active:
+		_push_web_state(true)
+		_emit_web_event("state", {"demo": false})
+	return was_active
+
+func _web_restart(_args: Array) -> bool:
+	_web_demo_active = false
+	reset_game()
+	_push_web_state(true)
+	_emit_web_event("state", {"demo": false, "restart": true})
+	return true
+
+func _web_state_dict() -> Dictionary:
+	var board: Dictionary = grid.get_board_stats()
+	var face_name: String = VolumetricGrid.FACE_NAMES[current_viewed_face]
+	var staked: int = int(board.get("gems_staked", 0))
+	var cracked: int = int(board.get("gems_cracked", 0))
+	return {
+		"v": 1,
+		"ready": true,
+		"demo": _web_demo_active,
+		"game_over": game_over,
+		"game_won": game_won,
+		"difficulty": current_difficulty,
+		"strikes": strikes,
+		"max_strikes": max_strikes,
+		"face": current_viewed_face,
+		"face_name": face_name,
+		"score": staked + cracked,
+		"gems_staked": staked,
+		"gems_cracked": cracked,
+		"gems_total": int(board.get("gem_total", 0)),
+		"gems_populated": bool(board.get("gems_populated", false)),
+		"rock_excavated": int(board.get("rock_excavated", 0)),
+		"rock_total": int(board.get("rock_total", 0)),
+		"misplaced_marks": int(board.get("misplaced_marks", 0)),
+		"resolved_cells": int(board.get("resolved_cells", 0)),
+		"total_cells": int(board.get("total_cells", 0)),
+		"faces_complete": int(board.get("faces_complete", 0)),
+		"surveyed_faces": surveyed_faces.size(),
+	}
+
+func _push_web_state(force: bool = false) -> void:
+	if not _web_bridge_ready:
+		return
+	var state: Dictionary = _web_state_dict()
+	if not force and not _web_last_state.is_empty():
+		var previous: Dictionary = _web_last_state
+		if state["score"] != previous.get("score", 0):
+			_emit_web_event("score", state)
+		if state["rock_excavated"] != previous.get("rock_excavated", 0):
+			_emit_web_event("turn", state)
+		if state["face"] != previous.get("face", 0):
+			_emit_web_event("state", state)
+		if bool(state["game_won"]) and not bool(previous.get("game_won", false)):
+			_emit_web_event("win", state)
+		if bool(state["game_over"]) and not bool(previous.get("game_over", false)):
+			_emit_web_event("lose", state)
+	_web_last_state = state.duplicate(true)
+	JavaScriptBridge.eval("window.__gmState = %s;" % JSON.stringify(state), true)
+
+func _emit_web_event(event_type: String, extra: Dictionary = {}) -> void:
+	if not _web_bridge_ready:
+		return
+	var detail: Dictionary = {"v": 1, "type": event_type}
+	detail.merge(extra, true)
+	JavaScriptBridge.eval(
+		"window.dispatchEvent(new CustomEvent('gemminer:event', { detail: %s }))" % JSON.stringify(detail),
+		true
+	)
